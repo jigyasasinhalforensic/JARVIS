@@ -1,9 +1,9 @@
 import asyncio
+import io
 import os
-import re
+import tempfile
 import threading
 import time
-from pathlib import Path
 
 import edge_tts
 import keyboard
@@ -11,102 +11,130 @@ import numpy as np
 import pygame
 import sounddevice as sd
 import speech_recognition as sr
-from openwakeword.model import Model as WakeWordModel
+from openwakeword.model import Model
+from scipy.io.wavfile import write as wav_write
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-VOICE_ID = os.getenv("VOICE_ID", "en-GB-RyanNeural")
+VOICE_NAME = os.getenv("JARVIS_VOICE", "en-GB-RyanNeural")
+WAKE_MODEL_NAME = os.getenv("WAKE_WORD_MODEL", "hey_jarvis")
 
-_speech_lock = threading.Lock()
-_manual_trigger_event = threading.Event()
+_hotkey_triggered = False
+_tts_lock = threading.Lock()
+_wake_model: Model | None = None
 
-
-def _clean_for_speech(text: str) -> str:
-    """Strips markdown symbols and code formatting so TTS reads cleanly."""
-    cleaned = re.sub(r"```[\s\S]*?```", " code block omitted. ", text)
-    cleaned = re.sub(r"[`*_#>~]", "", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+pygame.mixer.init()
 
 
-def set_system_music_ducking(duck: bool) -> None:
-    """Lowers or restores Windows media volume while JARVIS speaks."""
+def _get_wake_model() -> Model:
+    global _wake_model
+    if _wake_model is None:
+        _wake_model = Model(wakeword_models=[WAKE_MODEL_NAME], inference_framework="onnx")
+    return _wake_model
+
+
+def start_hotkey_listener(hotkey: str = "alt+j") -> None:
+    """Registers a global fallback hotkey (default Alt+J) to wake JARVIS anytime."""
+    def _on_hotkey() -> None:
+        global _hotkey_triggered
+        _hotkey_triggered = True
+
     try:
-        from pycaw.pycaw import AudioUtilities
+        keyboard.add_hotkey(hotkey, _on_hotkey)
+        print(f"[Hotkey listener active: {hotkey.upper()}]")
+    except Exception as exc:
+        print(f"[Hotkey listener warning]: {exc}")
 
-        sessions = AudioUtilities.GetAllSessions()
-        target_apps = {"spotify.exe", "chrome.exe", "msedge.exe", "vlc.exe", "brave.exe"}
-        for session in sessions:
-            if session.Process and session.Process.name().lower() in target_apps:
-                volume = session.SimpleAudioVolume
-                volume.SetMasterVolume(0.20 if duck else 1.0, None)
+
+def play_chime(freq: int = 880, duration_ms: int = 140) -> None:
+    """Plays a subtle Iron Man-style acoustic acknowledgment tone."""
+    try:
+        sample_rate = 22050
+        t = np.linspace(0, duration_ms / 1000.0, int(sample_rate * duration_ms / 1000.0), False)
+        envelope = np.exp(-t * 14.0)
+        tone = (np.sin(2 * np.pi * freq * t) * envelope * 0.25 * 32767).astype(np.int16)
+        stereo = np.column_stack((tone, tone))
+        sound = pygame.sndarray.make_sound(stereo)
+        sound.play()
     except Exception:
         pass
 
 
-async def _synthesize_audio(text: str, out_path: Path) -> None:
-    communicate = edge_tts.Communicate(text, voice=VOICE_ID, rate="+4%")
-    await communicate.save(str(out_path))
+def wait_for_wake_or_hotkey(threshold: float = 0.55) -> str:
+    """Continuously monitors the microphone for 'Hey Jarvis' or the global hotkey."""
+    global _hotkey_triggered
+    _hotkey_triggered = False
+    model = _get_wake_model()
+    model.reset()
 
+    sample_rate = 16000
+    chunk_size = 1280  # 80ms frame expected by openwakeword
 
-def speak(text: str) -> None:
-    """Speaks text aloud in the British butler voice while ducking background media."""
-    spoken_text = _clean_for_speech(text)
-    if not spoken_text:
-        return
+    with sd.InputStream(samplerate=sample_rate, channels=1, dtype="int16", blocksize=chunk_size) as stream:
+        while True:
+            if _hotkey_triggered:
+                _hotkey_triggered = False
+                play_chime(980, 140)
+                return "hotkey"
 
-    with _speech_lock:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = DATA_DIR / f"tts_{threading.get_ident()}.mp3"
-        try:
-            asyncio.run(_synthesize_audio(spoken_text, out_path))
-            set_system_music_ducking(True)
+            audio_chunk, _ = stream.read(chunk_size)
+            pcm = audio_chunk.flatten()
+            prediction = model.predict(pcm)
+            score = max(prediction.values()) if prediction else 0.0
 
-            if not pygame.mixer.get_init():
-                pygame.mixer.init()
-            pygame.mixer.music.load(str(out_path))
-            pygame.mixer.music.play()
-            while pygame.mixer.music.get_busy():
-                time.sleep(0.08)
-            pygame.mixer.music.unload()
-        except Exception as exc:
-            print(f"[Voice TTS Error]: {exc}")
-        finally:
-            set_system_music_ducking(False)
-            if out_path.exists():
-                try:
-                    out_path.unlink()
-                except OSError:
-                    pass
-
-
-def play_chime(freq: int = 880, duration: float = 0.12) -> None:
-    """Plays a subtle futuristic activation tone when wake word or hotkey triggers."""
-    try:
-        sample_rate = 44100
-        t = np.linspace(0, duration, int(sample_rate * duration), False)
-        tone = 0.25 * np.sin(2 * np.pi * freq * t) * np.exp(-6 * t)
-        sd.play(tone.astype(np.float32), sample_rate)
-        sd.wait()
-    except Exception:
-        pass
+            if score >= threshold:
+                model.reset()
+                play_chime(880, 140)
+                return "wake_word"
 
 
 def listen_command(timeout: float = 6.0, phrase_time_limit: float = 15.0) -> str:
-    """Listens via the microphone and transcribes spoken commands to text."""
+    """Records speech via sounddevice (no PyAudio required) and transcribes via Google STT."""
     recognizer = sr.Recognizer()
-    recognizer.pause_threshold = 0.9
-    recognizer.energy_threshold = 300
-    recognizer.dynamic_energy_threshold = True
+    sample_rate = 16000
+    block_duration = 0.25  # 250ms chunks
+    block_size = int(sample_rate * block_duration)
+    silence_threshold = 300.0  # RMS amplitude threshold
+    max_silence_blocks = int(1.5 / block_duration)  # stop 1.5s after you finish speaking
+
+    recorded_chunks = []
+    started_speaking = False
+    silent_blocks = 0
+    start_time = time.time()
 
     try:
-        with sr.Microphone() as source:
-            recognizer.adjust_for_ambient_noise(source, duration=0.35)
-            audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=phrase_time_limit)
-        text = recognizer.recognize_google(audio)
+        with sd.InputStream(samplerate=sample_rate, channels=1, dtype="int16", blocksize=block_size) as stream:
+            while True:
+                elapsed = time.time() - start_time
+                if not started_speaking and elapsed > timeout:
+                    return ""
+                if started_speaking and elapsed > (timeout + phrase_time_limit):
+                    break
+
+                indata, _ = stream.read(block_size)
+                rms = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2)))
+
+                if rms > silence_threshold:
+                    started_speaking = True
+                    silent_blocks = 0
+                    recorded_chunks.append(indata.copy())
+                elif started_speaking:
+                    recorded_chunks.append(indata.copy())
+                    silent_blocks += 1
+                    if silent_blocks >= max_silence_blocks:
+                        break
+
+        if not recorded_chunks:
+            return ""
+
+        audio_np = np.concatenate(recorded_chunks, axis=0)
+        wav_buf = io.BytesIO()
+        wav_write(wav_buf, sample_rate, audio_np)
+        wav_buf.seek(0)
+
+        with sr.AudioFile(wav_buf) as source:
+            audio_data = recognizer.record(source)
+
+        text = recognizer.recognize_google(audio_data, language="en-IN")
         return text.strip()
-    except sr.WaitTimeoutError:
-        return ""
     except sr.UnknownValueError:
         return ""
     except Exception as exc:
@@ -114,42 +142,44 @@ def listen_command(timeout: float = 6.0, phrase_time_limit: float = 15.0) -> str
         return ""
 
 
-def start_hotkey_listener(hotkey: str = "alt+j") -> None:
-    """Registers a global hotkey fallback (Alt + J) to trigger JARVIS in noisy rooms."""
-    def _on_hotkey() -> None:
-        print(f"[Hotkey {hotkey.upper()} triggered]")
-        _manual_trigger_event.set()
-
-    try:
-        keyboard.add_hotkey(hotkey, _on_hotkey)
-    except Exception as exc:
-        print(f"[Hotkey Warning]: Could not bind {hotkey}: {exc}")
+async def _synthesize_mp3(text: str, out_path: str) -> None:
+    communicate = edge_tts.Communicate(text=text, voice=VOICE_NAME, rate="+4%")
+    await communicate.save(out_path)
 
 
-def wait_for_wake_or_hotkey(threshold: float = 0.55) -> str:
-    """Blocks until either 'Hey Jarvis' wake word or Alt+J hotkey is detected."""
-    _manual_trigger_event.clear()
-    oww_model = WakeWordModel(wakeword_models=["hey_jarvis"], inference_framework="onnx")
-    sample_rate = 16000
-    chunk_size = 1280
+def speak(text: str) -> None:
+    """Speaks text aloud in a British butler voice while ducking any playing music."""
+    clean = (text or "").strip()
+    if not clean:
+        return
 
-    with sd.InputStream(samplerate=sample_rate, channels=1, dtype="int16", blocksize=chunk_size) as stream:
-        while True:
-            if _manual_trigger_event.is_set():
-                _manual_trigger_event.clear()
-                play_chime(980, 0.12)
-                return "hotkey"
+    with _tts_lock:
+        tmp_path = None
+        was_music_playing = False
+        prev_volume = 1.0
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
+                tmp_path = tmp.name
 
-            audio_chunk, _ = stream.read(chunk_size)
-            pcm = audio_chunk.flatten()
-            prediction = oww_model.predict(pcm)
-            score = prediction.get("hey_jarvis", 0.0)
-            if score >= threshold:
-                oww_model.reset()
-                play_chime(880, 0.12)
-                return "wake_word"
+            asyncio.run(_synthesize_mp3(clean, tmp_path))
 
+            if pygame.mixer.music.get_busy():
+                was_music_playing = True
+                prev_volume = pygame.mixer.music.get_volume()
+                pygame.mixer.music.set_volume(max(0.12, prev_volume * 0.25))
 
-if __name__ == "__main__":
-    print("Testing British Butler voice...")
-    speak("Good evening. Voice synthesis and audio ducking systems are calibrated and ready.")
+            voice_sound = pygame.mixer.Sound(tmp_path)
+            channel = voice_sound.play()
+            while channel and channel.get_busy():
+                time.sleep(0.05)
+
+        except Exception as exc:
+            print(f"[TTS Error]: {exc}")
+        finally:
+            if was_music_playing:
+                pygame.mixer.music.set_volume(prev_volume)
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
