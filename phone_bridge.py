@@ -36,14 +36,14 @@ def show_desktop_toast(title: str, message: str) -> str:
 
 
 def send_to_phone(message: str, title: str = "J.A.R.V.I.S.") -> str:
-    """Sends a message or alert from the laptop to the Android phone via Tailscale MacroDroid webhook."""
+    """Sends a message or alert from the laptop to the Android phone via MacroDroid webhook."""
     if not PHONE_WEBHOOK_URL or "100.x.x.x" in PHONE_WEBHOOK_URL:
         show_desktop_toast(title, message)
         return "Phone webhook URL is not configured yet; displayed desktop notification instead."
     try:
         resp = requests.post(
             PHONE_WEBHOOK_URL,
-            json={"title": title, "message": message},
+            params={"jarvis_reply": message[:400]},
             headers={"X-Jarvis-Token": BRIDGE_TOKEN},
             timeout=6,
         )
