@@ -1,73 +1,122 @@
-import ctypes
-import io
 import os
-import shutil
 import subprocess
 import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
 
-import psutil
 import pyautogui
-import screen_brightness_control as sbc
-from google import genai
-from google.genai import types
+import pygame
+import psutil
+from PIL import ImageGrab
 
-APP_COMMANDS = {
-    "notepad": "notepad.exe",
-    "calculator": "calc.exe",
-    "calc": "calc.exe",
-    "chrome": "chrome.exe",
-    "google chrome": "chrome.exe",
-    "edge": "msedge.exe",
-    "microsoft edge": "msedge.exe",
-    "vs code": "code",
+pyautogui.FAILSAFE = True
+pyautogui.PAUSE = 0.25
+
+if not pygame.mixer.get_init():
+    pygame.mixer.init()
+
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a"}
+
+APP_ALIASES = {
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "browser": "msedge",
+    "edge": "msedge",
+    "notepad": "notepad",
+    "calculator": "calc",
+    "calc": "calc",
     "vscode": "code",
-    "visual studio code": "code",
-    "terminal": "wt.exe",
-    "cmd": "cmd.exe",
-    "command prompt": "cmd.exe",
-    "explorer": "explorer.exe",
-    "file explorer": "explorer.exe",
-    "settings": "ms-settings:",
+    "vs code": "code",
+    "code": "code",
+    "terminal": "wt",
+    "powershell": "powershell",
+    "cmd": "cmd",
+    "explorer": "explorer",
+    "file explorer": "explorer",
     "spotify": "spotify:",
     "whatsapp": "whatsapp:",
-    "word": "winword.exe",
-    "excel": "excel.exe",
-    "powerpoint": "powerpnt.exe",
+    "settings": "ms-settings:",
+    "task manager": "taskmgr",
+    "paint": "mspaint",
+    "word": "winword",
+    "excel": "excel",
+    "powerpoint": "powerpnt",
 }
 
-PROCESS_NAMES = {
-    "notepad": "notepad.exe",
-    "calculator": "CalculatorApp.exe",
-    "calc": "CalculatorApp.exe",
+PROCESS_ALIASES = {
     "chrome": "chrome.exe",
     "google chrome": "chrome.exe",
     "edge": "msedge.exe",
-    "microsoft edge": "msedge.exe",
-    "vs code": "Code.exe",
+    "notepad": "notepad.exe",
+    "calculator": "CalculatorApp.exe",
     "vscode": "Code.exe",
+    "vs code": "Code.exe",
     "spotify": "Spotify.exe",
-    "whatsapp": "WhatsApp.exe",
     "word": "WINWORD.EXE",
     "excel": "EXCEL.EXE",
     "powerpoint": "POWERPNT.EXE",
 }
 
-WORKSPACE_DIR = Path(__file__).resolve().parent / "workspace"
+
+def _find_local_audio(query: str) -> Path | None:
+    """Searches Music, Downloads, Desktop, OneDrive Music, and local project folders for a matching audio file."""
+    home = Path.home()
+    search_roots = [
+        Path(__file__).resolve().parent,
+        Path(__file__).resolve().parent / "music",
+        Path(__file__).resolve().parent / "assets",
+        home / "Music",
+        home / "OneDrive" / "Music",
+        home / "Downloads",
+        home / "OneDrive" / "Desktop",
+        home / "Desktop",
+    ]
+
+    all_tracks: list[Path] = []
+    seen: set[Path] = set()
+    for root in search_roots:
+        if not root.exists():
+            continue
+        try:
+            for item in root.rglob("*"):
+                if item.is_file() and item.suffix.lower() in AUDIO_EXTENSIONS and item not in seen:
+                    seen.add(item)
+                    all_tracks.append(item)
+        except Exception:
+            continue
+
+    if not all_tracks:
+        return None
+
+    q = query.strip().lower()
+    if not q or q in ("music", "a song", "song", "something", "any song", "random"):
+        return all_tracks[0]
+
+    for track in all_tracks:
+        if q in track.stem.lower():
+            return track
+
+    q_words = [w for w in q.split() if len(w) > 1]
+    if q_words:
+        for track in all_tracks:
+            stem_low = track.stem.lower()
+            if all(w in stem_low for w in q_words):
+                return track
+
+    return None
 
 
 def open_app(app_name: str) -> str:
-    """Opens a desktop application, URI protocol, or Windows setting by name."""
-    key = app_name.strip().lower()
-    target = APP_COMMANDS.get(key, app_name.strip())
+    """Opens any Windows application, URI scheme, or executable by name."""
+    target = app_name.strip().lower()
+    cmd = APP_ALIASES.get(target, app_name.strip())
     try:
-        os.startfile(target)
+        os.startfile(cmd)
         return f"Opened {app_name}."
     except Exception:
         try:
-            subprocess.Popen(target, shell=True)
+            subprocess.Popen(cmd, shell=True)
             return f"Launched {app_name}."
         except Exception as exc:
             return f"Could not open {app_name}: {exc}"
@@ -75,23 +124,23 @@ def open_app(app_name: str) -> str:
 
 def close_app(app_name: str) -> str:
     """Closes a running Windows application by name."""
-    key = app_name.strip().lower()
-    proc = PROCESS_NAMES.get(key, f"{key}.exe" if not key.endswith(".exe") else key)
+    target = app_name.strip().lower()
+    proc_name = PROCESS_ALIASES.get(target, f"{app_name.strip()}.exe")
     try:
-        subprocess.run(["taskkill", "/F", "/IM", proc], capture_output=True, text=True, check=False)
+        subprocess.run(["taskkill", "/F", "/IM", proc_name], capture_output=True, text=True, check=False)
         return f"Closed {app_name}."
     except Exception as exc:
-        return f"Could not close {app_name}: {exc}"
+        return f"Failed to close {app_name}: {exc}"
 
 
 def interact_with_app(action: str, text: str = "", shortcut: str = "") -> str:
-    """Types text, presses a key, or triggers a keyboard shortcut in the active window."""
+    """Performs GUI automation inside the active window: type_text, press_key, or hotkey."""
     try:
         act = action.strip().lower()
-        if act == "type" and text:
+        if act == "type_text" and text:
             pyautogui.write(text, interval=0.02)
-            return "Typed text into active window."
-        if act == "press" and text:
+            return "Typed requested text."
+        if act == "press_key" and text:
             pyautogui.press(text.strip().lower())
             return f"Pressed {text}."
         if act == "hotkey" and shortcut:
@@ -103,17 +152,26 @@ def interact_with_app(action: str, text: str = "", shortcut: str = "") -> str:
         return f"UI interaction failed: {exc}"
 
 
-def play_media(query: str, platform: str = "youtube") -> str:
-    """Plays music or videos on Spotify or YouTube."""
+def play_media(query: str, platform: str = "auto") -> str:
+    """Plays local audio via built-in pygame mixer if present, otherwise auto-plays directly in Spotify app."""
     try:
-        encoded = urllib.parse.quote(query.strip())
-        if platform.strip().lower() == "spotify":
-            os.startfile(f"spotify:search:{encoded}")
-            time.sleep(2.5)
-            pyautogui.press("enter")
-            return f"Playing {query} on Spotify."
-        webbrowser.open(f"https://www.youtube.com/results?search_query={encoded}")
-        return f"Opened YouTube search for {query}."
+        clean_q = query.strip()
+        plat = platform.strip().lower()
+
+        if plat in ("auto", "local"):
+            track = _find_local_audio(clean_q)
+            if track is not None:
+                pygame.mixer.music.load(str(track))
+                pygame.mixer.music.set_volume(0.85)
+                pygame.mixer.music.play()
+                return f"Playing {track.stem}."
+
+        # Auto-play directly in the Windows Spotify desktop app (no browser search page)
+        encoded = urllib.parse.quote(clean_q)
+        os.startfile(f"spotify:search:{encoded}")
+        time.sleep(2.8)
+        pyautogui.press("enter")
+        return f"Playing {clean_q} on Spotify."
     except Exception as exc:
         return f"Media playback failed: {exc}"
 
@@ -129,144 +187,154 @@ def search_web(query: str) -> str:
 
 
 def media_control(command: str) -> str:
-    """Controls system media and volume (play, pause, next, previous, mute, volume up, volume down)."""
-    mapping = {
-        "play": "playpause",
+    """Controls built-in pygame background music first, then system media keys."""
+    cmd = command.strip().lower()
+
+    if cmd == "stop":
+        if pygame.mixer.music.get_busy():
+            pygame.mixer.music.stop()
+            return "Stopped background music."
+        pyautogui.press("stop")
+        return "Stopped media."
+
+    if cmd in ("pause", "play", "play_pause"):
+        if pygame.mixer.music.get_busy():
+            pygame.mixer.music.pause()
+            return "Paused music."
+        try:
+            pygame.mixer.music.unpause()
+            if pygame.mixer.music.get_busy():
+                return "Resumed music."
+        except Exception:
+            pass
+
+    key_map = {
+        "play_pause": "playpause",
         "pause": "playpause",
-        "playpause": "playpause",
+        "play": "playpause",
         "next": "nexttrack",
         "previous": "prevtrack",
-        "prev": "prevtrack",
+        "stop": "stop",
+        "volume_up": "volumeup",
+        "volume_down": "volumedown",
         "mute": "volumemute",
-        "unmute": "volumemute",
-        "volume up": "volumeup",
-        "volume down": "volumedown",
     }
-    key = mapping.get(command.strip().lower())
+    key = key_map.get(cmd)
     if not key:
         return f"Unsupported media command: {command}"
-    try:
+    if key in ("volumeup", "volumedown"):
+        for _ in range(5):
+            pyautogui.press(key)
+    else:
         pyautogui.press(key)
-        return f"Executed media command: {command}."
-    except Exception as exc:
-        return f"Media control failed: {exc}"
+    return f"Executed media control: {command}."
 
 
 def set_brightness(level: int) -> str:
-    """Sets laptop display brightness from 0 to 100."""
+    """Sets Windows display brightness percentage (0-100)."""
+    clamped = max(0, min(100, int(level)))
+    ps_cmd = f"(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1,{clamped})"
     try:
-        clamped = max(0, min(100, int(level)))
-        sbc.set_brightness(clamped)
-        return f"Display brightness set to {clamped}%."
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, check=False)
+        return f"Screen brightness set to {clamped}%."
     except Exception as exc:
-        return f"Brightness control failed: {exc}"
+        return f"Brightness adjustment failed: {exc}"
 
 
 def lock_laptop() -> str:
     """Locks the Windows workstation immediately."""
     try:
-        ctypes.windll.user32.LockWorkStation()
-        return "Workstation locked."
+        subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], check=False)
+        return "Laptop locked."
     except Exception as exc:
-        return f"Lock workstation failed: {exc}"
+        return f"Lock failed: {exc}"
 
 
 def get_system_diagnostics() -> str:
-    """Returns live CPU, RAM, disk, and battery telemetry."""
-    cpu = psutil.cpu_percent(interval=0.5)
-    mem = psutil.virtual_memory()
-    disk = psutil.disk_usage("C:\\")
+    """Returns real-time battery percentage, charging status, CPU load, and RAM usage."""
+    cpu = psutil.cpu_percent(interval=0.4)
+    ram = psutil.virtual_memory().percent
     battery = psutil.sensors_battery()
-    bat_str = (
-        f"{battery.percent}% ({'charging' if battery.power_plugged else 'on battery'})"
-        if battery
-        else "AC power"
-    )
-    return (
-        f"CPU load: {cpu}%. Memory: {mem.percent}% used "
-        f"({round(mem.used / (1024**3), 1)} of {round(mem.total / (1024**3), 1)} GB). "
-        f"C drive: {disk.percent}% used. Power: {bat_str}."
-    )
+    if battery:
+        plug_state = "plugged in" if battery.power_plugged else "on battery"
+        bat_str = f"Battery is at {battery.percent}% ({plug_state})"
+    else:
+        bat_str = "Battery telemetry unavailable"
+    return f"{bat_str}. CPU usage is {cpu}%, and RAM usage is {ram}%."
 
 
 def inspect_screen(question: str = "Describe what is currently on the screen concisely.") -> str:
-    """Captures a live screenshot and analyzes it with Gemini Vision."""
+    """Captures the current screen and analyzes it using Gemini Vision."""
     try:
-        screenshot = pyautogui.screenshot()
-        buf = io.BytesIO()
-        screenshot.save(buf, format="PNG")
-        img_bytes = buf.getvalue()
+        from google import genai
 
-        vision_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-        response = vision_client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[
-                types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                f"You are J.A.R.V.I.S. Answer concisely in 1-3 plain sentences without markdown symbols: {question}",
-            ],
+        img = ImageGrab.grab()
+        client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+        response = client.models.generate_content(
+            model="gemini-flash-latest",
+            contents=[img, question],
         )
-        return response.text.strip() if response.text else "Nothing legible was detected on the screen."
+        return (response.text or "Screen captured, no summary returned.").strip()
     except Exception as exc:
-        return f"Screen vision failed: {exc}"
+        return f"Screen inspection failed: {exc}"
 
 
 def manage_file(action: str, filepath: str, content: str = "", destination: str = "") -> str:
-    """Creates, reads, appends, lists, or moves files autonomously."""
+    """Manages local files and folders: read, write, append, delete, list_dir, make_dir, move."""
     try:
-        target = Path(filepath).expanduser()
-        if not target.is_absolute():
-            WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
-            target = WORKSPACE_DIR / target
-
+        p = Path(os.path.expanduser(filepath))
         act = action.strip().lower()
-        if act == "write":
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            return f"Wrote file: {target}"
-        if act == "append":
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("a", encoding="utf-8") as f:
-                f.write(content + "\n")
-            return f"Appended to file: {target}"
         if act == "read":
-            if not target.exists():
-                return f"File not found: {target}"
-            return target.read_text(encoding="utf-8")[:4000]
-        if act == "list":
-            if not target.exists():
-                return f"Directory not found: {target}"
-            items = [p.name for p in target.iterdir()][:40]
-            return f"Contents of {target}: {', '.join(items) if items else 'empty'}"
+            return p.read_text(encoding="utf-8", errors="replace")[:4000]
+        if act == "write":
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            return f"Wrote file {p}."
+        if act == "append":
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with p.open("a", encoding="utf-8") as f:
+                f.write(content)
+            return f"Appended to {p}."
+        if act == "delete":
+            if p.is_file():
+                p.unlink()
+                return f"Deleted file {p}."
+            return f"File not found: {p}"
+        if act == "list_dir":
+            if not p.exists():
+                return f"Directory not found: {p}"
+            items = [f"{'[DIR]' if x.is_dir() else '[FILE]'} {x.name}" for x in sorted(p.iterdir())[:50]]
+            return "\n".join(items) if items else "Directory is empty."
+        if act == "make_dir":
+            p.mkdir(parents=True, exist_ok=True)
+            return f"Created directory {p}."
         if act == "move" and destination:
-            dest = Path(destination).expanduser()
+            dest = Path(os.path.expanduser(destination))
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(target), str(dest))
-            return f"Moved {target} to {dest}"
+            p.replace(dest)
+            return f"Moved {p} to {dest}."
         return f"Unsupported file action: {action}"
     except Exception as exc:
         return f"File operation failed: {exc}"
 
 
 def run_autonomous_python(code: str) -> str:
-    """Writes and executes a Python script in the workspace to perform complex calculations or automation."""
+    """Executes custom Python automation code on the laptop and returns stdout/stderr."""
     try:
-        WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
-        script_path = WORKSPACE_DIR / "_autonomous_task.py"
-        script_path.write_text(code, encoding="utf-8")
-        proc = subprocess.run(
-            ["python", str(script_path)],
+        result = subprocess.run(
+            ["python", "-c", code],
             capture_output=True,
             text=True,
-            timeout=30,
-            cwd=str(WORKSPACE_DIR),
+            timeout=25,
+            check=False,
         )
-        output = (proc.stdout or "").strip()
-        errors = (proc.stderr or "").strip()
-        if proc.returncode == 0:
-            return f"Execution succeeded. Output:\n{output or '(no stdout)'}"
-        return f"Execution exited with code {proc.returncode}. Error:\n{errors}"
+        out = (result.stdout or "").strip()
+        err = (result.stderr or "").strip()
+        if result.returncode == 0:
+            return out if out else "Python script executed successfully."
+        return f"Script exited with code {result.returncode}: {err or out}"
     except Exception as exc:
-        return f"Autonomous script execution failed: {exc}"
+        return f"Python execution error: {exc}"
 
 
 SYSTEM_TOOLS = [
@@ -283,6 +351,3 @@ SYSTEM_TOOLS = [
     manage_file,
     run_autonomous_python,
 ]
-
-if __name__ == "__main__":
-    print(get_system_diagnostics())
