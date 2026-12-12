@@ -57,7 +57,7 @@ _MONTHS = {
     "september": 9, "sep": 9, "sept": 9,
     "october": 10, "oct": 10,
     "november": 11, "nov": 11,
-    "december": 12, "dec": 12,
+    "december": 12, "december": 12, "dec": 12,
 }
 
 
@@ -116,7 +116,6 @@ def _parse_and_schedule_reminder(text: str) -> str | None:
     now = datetime.now()
     low = text.lower().strip()
 
-    # Pattern A: "remind me to <task> in <N> minutes/hours/seconds"
     m_rel = re.search(
         r"remind\s+me\s+(?:to\s+|about\s+)?(.+?)\s+in\s+(\d+)\s*(second|seconds|sec|minute|minutes|min|mins|hour|hours|hr|hrs)\b",
         low,
@@ -136,7 +135,6 @@ def _parse_and_schedule_reminder(text: str) -> str | None:
         show_desktop_toast("Reminder Set", f"{task_msg} at {target_dt.strftime('%I:%M:%S %p')}")
         return f"[SILENT] Reminder scheduled for {target_dt.strftime('%I:%M %p')}."
 
-    # Pattern B: "remind me ... on <day> <month> [a night before / day before]"
     m_date = re.search(
         r"remind\s+me\s+(?:for\s+|about\s+|to\s+)?(.+?)\s+(?:on\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)(.*)$",
         low,
@@ -175,7 +173,7 @@ def _parse_and_schedule_reminder(text: str) -> str | None:
 
 
 def _try_direct_action(text: str) -> str | None:
-    """Handles built-in background music, time/date, reminders, notes, and system controls instantly & quietly."""
+    """Fast deterministic router for time/date, online YouTube playback, reminders, notes, and system controls."""
     clean = text.strip()
     low = clean.lower().rstrip(".!?")
 
@@ -189,17 +187,11 @@ def _try_direct_action(text: str) -> str | None:
     if any(k in low for k in ("battery", "system status", "diagnostics", "cpu usage", "ram usage")):
         return get_system_diagnostics()
 
-    # 3. Direct Built-In Background Music Player (quiet execution — never opens browser or talks over music)
-    if low in ("play music", "play a song", "play song", "play something"):
-        res = play_media("music", platform="local")
-        show_desktop_toast("J.A.R.V.I.S. Media", res)
-        return f"[SILENT] {res}"
-
-    m_play = re.match(r"^play\s+(?:song\s+|music\s+|track\s+|video\s+)?(.+?)(?:\s+on\s+(local|spotify))?$", low)
+    # 3. Direct Online YouTube Playback (quiet)
+    m_play = re.match(r"^play\s+(?:song\s+|music\s+|video\s+)?(.+?)(?:\s+on\s+youtube)?$", low)
     if m_play and low not in ("play", "resume"):
         song_query = m_play.group(1).strip()
-        plat = (m_play.group(2) or "local").strip()
-        res = play_media(song_query, platform=plat)
+        res = play_media(song_query, platform="youtube")
         show_desktop_toast("J.A.R.V.I.S. Media", res)
         return f"[SILENT] {res}"
 
@@ -215,7 +207,7 @@ def _try_direct_action(text: str) -> str | None:
     if low in ("mute", "unmute", "mute audio", "unmute audio"):
         return f"[SILENT] {media_control('mute')}"
 
-    # 5. Reminders (quiet scheduling + real SQLite persistence)
+    # 5. Reminders (quiet scheduling + SQLite persistence)
     if "remind me" in low:
         rem_res = _parse_and_schedule_reminder(clean)
         if rem_res is not None:
@@ -233,7 +225,7 @@ def _try_direct_action(text: str) -> str | None:
         show_desktop_toast("Memory Saved", note_body[:120])
         return "[SILENT] Saved to memory."
 
-    # 7. Recall Memories / Tasks (spoken aloud when asked)
+    # 7. Recall Memories / Tasks (spoken aloud)
     if any(k in low for k in ("what did i tell you to remember", "recall memories", "show my notes", "my memories", "what is in your memory")):
         return recall_memories()
     if any(k in low for k in ("what are my tasks", "list tasks", "show my tasks", "pending tasks", "my to do")):
@@ -274,15 +266,15 @@ def _build_system_instruction() -> str:
         "recalling memories/tasks, inspecting the screen, or reporting diagnostics.\n"
         "2. EXACT TIME & REMINDERS: Always use the exact current date/time above when calculating relative times "
         "(e.g., 'in 2 minutes' = add 2 minutes to ISO time) or dates (e.g., 'night before 14th December' = '2026-12-13 20:00:00'). "
-        "Never schedule a reminder in the same second as now unless requested. Always call 'add_reminder' with 'YYYY-MM-DD HH:MM:SS'.\n"
+        "Always call 'add_reminder' with 'YYYY-MM-DD HH:MM:SS'.\n"
         "3. MEMORY & TASKS: When asked to save a note or remember something, ALWAYS call 'save_memory' first and reply with '[SILENT] Saved.'. "
         "When asked what you remember or what tasks are pending, ALWAYS call 'recall_memories' or 'list_tasks' and speak the results clearly.\n"
-        "4. MUSIC PLAYBACK: Whenever the user asks to play a song or music, call 'play_media' with platform='local' (never 'open_app' on a browser) and reply with '[SILENT] Playing.'."
+        "4. ONLINE MEDIA: Whenever the user asks to play a song or video, call 'play_media' with platform='youtube' and reply with '[SILENT] Playing.'."
     )
 
 
 def ask_brain(user_input: str, is_background: bool = False) -> str:
-    """Processes commands via Instant Local Action Router + Gemini with AFC and automatic model fallback."""
+    """Processes commands via Instant Local Action Router + Online Gemini with automatic model fallback."""
     clean = (user_input or "").strip()
     if not clean:
         return ""
@@ -290,14 +282,12 @@ def ask_brain(user_input: str, is_background: bool = False) -> str:
     if not is_background:
         log_chat("user", clean)
 
-    # 1. Fast, deterministic local handling for built-in music, exact time/date, reminders, notes, and system controls
     direct_reply = _try_direct_action(clean)
     if direct_reply is not None:
         if not is_background:
             log_chat("assistant", direct_reply)
         return direct_reply
 
-    # 2. Gemini with live system date/time & automatic function calling
     history_rows = get_recent_chat(limit=6)
     history = []
     for row in history_rows[:-1] if not is_background else history_rows:

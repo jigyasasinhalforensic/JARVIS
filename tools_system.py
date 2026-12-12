@@ -1,22 +1,15 @@
 import os
 import subprocess
-import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
 
 import pyautogui
-import pygame
 import psutil
 from PIL import ImageGrab
 
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.25
-
-if not pygame.mixer.get_init():
-    pygame.mixer.init()
-
-AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a"}
 
 APP_ALIASES = {
     "chrome": "chrome",
@@ -34,7 +27,6 @@ APP_ALIASES = {
     "cmd": "cmd",
     "explorer": "explorer",
     "file explorer": "explorer",
-    "spotify": "spotify:",
     "whatsapp": "whatsapp:",
     "settings": "ms-settings:",
     "task manager": "taskmgr",
@@ -52,59 +44,10 @@ PROCESS_ALIASES = {
     "calculator": "CalculatorApp.exe",
     "vscode": "Code.exe",
     "vs code": "Code.exe",
-    "spotify": "Spotify.exe",
     "word": "WINWORD.EXE",
     "excel": "EXCEL.EXE",
     "powerpoint": "POWERPNT.EXE",
 }
-
-
-def _find_local_audio(query: str) -> Path | None:
-    """Searches Music, Downloads, Desktop, OneDrive Music, and local project folders for a matching audio file."""
-    home = Path.home()
-    search_roots = [
-        Path(__file__).resolve().parent,
-        Path(__file__).resolve().parent / "music",
-        Path(__file__).resolve().parent / "assets",
-        home / "Music",
-        home / "OneDrive" / "Music",
-        home / "Downloads",
-        home / "OneDrive" / "Desktop",
-        home / "Desktop",
-    ]
-
-    all_tracks: list[Path] = []
-    seen: set[Path] = set()
-    for root in search_roots:
-        if not root.exists():
-            continue
-        try:
-            for item in root.rglob("*"):
-                if item.is_file() and item.suffix.lower() in AUDIO_EXTENSIONS and item not in seen:
-                    seen.add(item)
-                    all_tracks.append(item)
-        except Exception:
-            continue
-
-    if not all_tracks:
-        return None
-
-    q = query.strip().lower()
-    if not q or q in ("music", "a song", "song", "something", "any song", "random"):
-        return all_tracks[0]
-
-    for track in all_tracks:
-        if q in track.stem.lower():
-            return track
-
-    q_words = [w for w in q.split() if len(w) > 1]
-    if q_words:
-        for track in all_tracks:
-            stem_low = track.stem.lower()
-            if all(w in stem_low for w in q_words):
-                return track
-
-    return None
 
 
 def open_app(app_name: str) -> str:
@@ -152,28 +95,15 @@ def interact_with_app(action: str, text: str = "", shortcut: str = "") -> str:
         return f"UI interaction failed: {exc}"
 
 
-def play_media(query: str, platform: str = "auto") -> str:
-    """Plays local audio via built-in pygame mixer if present, otherwise auto-plays directly in Spotify app."""
+def play_media(query: str, platform: str = "youtube") -> str:
+    """Opens and plays requested music or video directly online via YouTube in the default browser."""
     try:
         clean_q = query.strip()
-        plat = platform.strip().lower()
-
-        if plat in ("auto", "local"):
-            track = _find_local_audio(clean_q)
-            if track is not None:
-                pygame.mixer.music.load(str(track))
-                pygame.mixer.music.set_volume(0.85)
-                pygame.mixer.music.play()
-                return f"Playing {track.stem}."
-
-        # Auto-play directly in the Windows Spotify desktop app (no browser search page)
         encoded = urllib.parse.quote(clean_q)
-        os.startfile(f"spotify:search:{encoded}")
-        time.sleep(2.8)
-        pyautogui.press("enter")
-        return f"Playing {clean_q} on Spotify."
+        webbrowser.open(f"https://www.youtube.com/results?search_query={encoded}")
+        return f"Opened YouTube for {clean_q}."
     except Exception as exc:
-        return f"Media playback failed: {exc}"
+        return f"Online media playback failed: {exc}"
 
 
 def search_web(query: str) -> str:
@@ -187,27 +117,8 @@ def search_web(query: str) -> str:
 
 
 def media_control(command: str) -> str:
-    """Controls built-in pygame background music first, then system media keys."""
+    """Controls active media playback using system media keys."""
     cmd = command.strip().lower()
-
-    if cmd == "stop":
-        if pygame.mixer.music.get_busy():
-            pygame.mixer.music.stop()
-            return "Stopped background music."
-        pyautogui.press("stop")
-        return "Stopped media."
-
-    if cmd in ("pause", "play", "play_pause"):
-        if pygame.mixer.music.get_busy():
-            pygame.mixer.music.pause()
-            return "Paused music."
-        try:
-            pygame.mixer.music.unpause()
-            if pygame.mixer.music.get_busy():
-                return "Resumed music."
-        except Exception:
-            pass
-
     key_map = {
         "play_pause": "playpause",
         "pause": "playpause",
